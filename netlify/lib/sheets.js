@@ -53,17 +53,10 @@ function isConfigured() {
 let cachedSheet = null;
 
 async function getSheet() {
-  if (cachedSheet) {
-    // Header dibaca ulang di setiap request. Kalau tidak, container yang masih
-    // "hangat" akan memakai header lama, sehingga kolom yang baru ditambahkan
-    // manual di spreadsheet (misalnya "Diteruskan Kepada") tidak ikut tersimpan.
-    try {
-      await cachedSheet.loadHeaderRow();
-    } catch (err) {
-      console.error("[sheets] Gagal membaca ulang header:", err.message);
-    }
-    return cachedSheet;
-  }
+  // Header TIDAK dibaca ulang di setiap request (hemat panggilan ke Google).
+  // Kalau ada kolom baru yang ditambahkan manual di spreadsheet, keepKnownColumns()
+  // akan membaca ulang header sendiri saat kolom itu dibutuhkan.
+  if (cachedSheet) return cachedSheet;
 
   const creds = getServiceAccountCredentials();
   if (!creds || !process.env.GOOGLE_SHEET_ID) return null;
@@ -106,8 +99,17 @@ function safeCell(value) {
 // Hanya kirim kolom yang benar-benar ada di sheet. Kolom yang belum dibuat
 // (misal header baru belum ditambahkan manual) dilewati dengan peringatan,
 // supaya sinkronisasi kolom lain tetap berjalan.
-function keepKnownColumns(sheet, values) {
-  const known = new Set(sheet.headerValues || []);
+async function keepKnownColumns(sheet, values) {
+  let known = new Set(sheet.headerValues || []);
+  if (Object.keys(values).some((k) => !known.has(k))) {
+    // Mungkin kolom baru saja ditambahkan manual di spreadsheet: baca ulang header sekali.
+    try {
+      await sheet.loadHeaderRow();
+    } catch (err) {
+      console.error("[sheets] Gagal membaca ulang header:", err.message);
+    }
+    known = new Set(sheet.headerValues || []);
+  }
   const result = {};
   for (const [key, val] of Object.entries(values)) {
     if (known.has(key)) result[key] = val;
@@ -121,12 +123,14 @@ function rowValuesFromItem(item, siteUrl) {
   let dokumenValue = "";
 
   if (attachments.length > 0) {
-    const utama = attachments[0];
-    const linkTujuan = `${siteUrl.replace(/\/$/, "")}/?agendaId=${item.id}&fileId=${utama.id}`;
+    // Yang ditampilkan adalah PDF yang paling baru diupload, supaya setiap upload
+    // baru langsung terlihat di kolom Dokumen.
+    const terbaru = attachments[attachments.length - 1];
+    const linkTujuan = `${siteUrl.replace(/\/$/, "")}/?agendaId=${item.id}&fileId=${terbaru.id}`;
     const label =
       attachments.length > 1
-        ? `${utama.name} (+${attachments.length - 1} lainnya)`
-        : utama.name;
+        ? `${terbaru.name} (+${attachments.length - 1} lainnya)`
+        : terbaru.name;
     // Tanda kutip di nama file (kalau ada) wajib di-escape jadi "" sesuai
     // aturan formula Google Sheets, supaya formula HYPERLINK-nya tidak rusak.
     const labelAman = label.replace(/"/g, '""');
@@ -147,6 +151,22 @@ function rowValuesFromItem(item, siteUrl) {
   };
 }
 
+// Mencari baris agenda di sheet. Normalnya cukup lewat kolom ID. Kalau ID yang
+// sama ternyata ada di lebih dari satu baris (akibat data lama yang bentrok),
+// dipilih baris yang juga cocok asal surat & keterangannya, supaya baris yang
+// benar yang diperbarui — bukan selalu baris pertama.
+function pilihBaris(rows, id, item) {
+  const kandidat = rows.filter((r) => r.get("ID") === String(id));
+  if (kandidat.length <= 1 || !item) return kandidat[0];
+  const cocok = kandidat.find(
+    (r) =>
+      String(r.get("Asal Surat") || "").trim() === String(item.asalSurat || "").trim() &&
+      String(r.get("Keterangan") || "").trim() === String(item.keterangan || "").trim()
+  );
+  console.warn(`[sheets] ID ${id} ada ${kandidat.length} baris di sheet — dipilih yang cocok asal surat & keterangan.`);
+  return cocok || kandidat[0];
+}
+
 // Buat baris baru kalau agenda ini belum pernah disinkronkan, atau update baris
 // yang sudah ada (dicocokkan lewat kolom ID) kalau sudah pernah — dipakai untuk
 // create, edit, maupun setelah upload dokumen (supaya kolom Dokumen ikut update).
@@ -165,7 +185,7 @@ async function insertAgendaRow(item, siteUrl) {
     const sheet = await getSheet();
     if (!sheet) return;
 
-    await sheet.addRow(keepKnownColumns(sheet, rowValuesFromItem(item, siteUrl)));
+    await sheet.addRow(await keepKnownColumns(sheet, rowValuesFromItem(item, siteUrl)));
     console.log(`[sheets] Baris agenda #${item.id} berhasil ditambahkan.`);
   } catch (err) {
     console.error("[sheets] Gagal sinkron ke Google Sheets:", err.message);
@@ -184,16 +204,17 @@ async function upsertAgendaRow(item, siteUrl) {
     if (!sheet) return;
 
     const rows = await sheet.getRows();
-    const existing = rows.find((r) => r.get("ID") === String(item.id));
-    const values = keepKnownColumns(sheet, rowValuesFromItem(item, siteUrl));
+    const existing = pilihBaris(rows, item.id, item);
+    const values = await keepKnownColumns(sheet, rowValuesFromItem(item, siteUrl));
 
     if (existing) {
       Object.entries(values).forEach(([key, val]) => existing.set(key, val));
       await existing.save();
+      console.log(`[sheets] Baris agenda #${item.id} diperbarui (kolom Dokumen: ${values.Dokumen ? "terisi" : "kosong"}).`);
     } else {
       await sheet.addRow(values);
+      console.log(`[sheets] Baris agenda #${item.id} ditambahkan (belum ada sebelumnya).`);
     }
-    console.log(`[sheets] Baris agenda #${item.id} berhasil disinkron.`);
   } catch (err) {
     console.error("[sheets] Gagal sinkron ke Google Sheets:", err.message);
   }
@@ -206,7 +227,7 @@ async function deleteAgendaRow(itemId) {
     if (!sheet) return;
 
     const rows = await sheet.getRows();
-    const existing = rows.find((r) => r.get("ID") === String(itemId));
+    const existing = pilihBaris(rows, itemId, null);
     if (existing) await existing.delete();
   } catch (err) {
     console.error("[sheets] Gagal hapus baris di Google Sheets:", err.message);

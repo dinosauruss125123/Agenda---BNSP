@@ -1,8 +1,9 @@
-const { connectLambda } = require("@netlify/blobs");
+const { connectLambda, getStore } = require("@netlify/blobs");
 const { requireUser } = require("../lib/auth");
 const { readState, writeState } = require("../lib/db");
 const { upsertAgendaRow, deleteAgendaRow } = require("../lib/sheets");
 const { cleanRecipients } = require("../lib/recipients");
+const { validateAgendaInput } = require("../lib/validate");
 
 const VALID_TAGS = [
   "Dipelajari/Dicermati",
@@ -64,6 +65,16 @@ exports.handler = async (event) => {
 
       if (user.role !== "sekretaris") return json(403, { error: "Tidak punya akses" });
 
+      const errValidasi = validateAgendaInput({
+        tanggal: body.tanggal || item.tanggal,
+        jam: body.jam || item.jam,
+        asalSurat: body.asalSurat !== undefined ? body.asalSurat : item.asalSurat,
+        keterangan: body.keterangan !== undefined ? body.keterangan : item.keterangan,
+        noDisposisi: body.noDisposisi !== undefined ? body.noDisposisi : item.noDisposisi,
+        noSurat: body.noSurat !== undefined ? body.noSurat : item.noSurat,
+      });
+      if (errValidasi) return json(400, { error: errValidasi });
+
       if (body.tanggal) item.tanggal = body.tanggal;
       if (body.jam) item.jam = body.jam;
       if (body.asalSurat) item.asalSurat = String(body.asalSurat).trim();
@@ -81,8 +92,12 @@ exports.handler = async (event) => {
 
     if (event.httpMethod === "DELETE") {
       if (user.role !== "sekretaris") return json(403, { error: "Hanya Sekretaris yang boleh menghapus agenda" });
+      const fileIds = (item.attachments || []).map((f) => f.id);
       state.agenda = state.agenda.filter((a) => a.id !== id);
       await writeState(state);
+      // Hapus juga file PDF-nya dari storage, supaya tidak jadi sampah yang menumpuk
+      const filesStore = getStore("pdf-files");
+      await Promise.all(fileIds.map((fid) => filesStore.delete(fid).catch(() => {})));
       await deleteAgendaRow(id); // hapus baris terkait di Google Sheets juga
       return json(200, { ok: true });
     }

@@ -72,8 +72,13 @@ exports.handler = async (event) => {
       return json(400, { error: "Gagal membaca file: " + e.message });
     }
 
-    const isPdf = parsed.mimeType === "application/pdf" && (parsed.fileName || "").toLowerCase().endsWith(".pdf");
-    if (!isPdf) return json(400, { error: "Hanya file PDF yang diperbolehkan" });
+    // Beberapa HP Android (terutama dari aplikasi file manager) mengirim PDF sebagai
+    // "application/octet-stream", jadi tipe MIME saja tidak cukup. Yang dipastikan:
+    // nama berakhiran .pdf, tipe MIME wajar, dan isi file benar-benar berawalan %PDF.
+    const namaPdf = (parsed.fileName || "").toLowerCase().endsWith(".pdf");
+    const mimeWajar = ["application/pdf", "application/x-pdf", "application/octet-stream", "", null, undefined].includes(parsed.mimeType);
+    const isiPdf = parsed.buffer.subarray(0, 1024).toString("latin1").includes("%PDF-");
+    if (!namaPdf || !mimeWajar || !isiPdf) return json(400, { error: "Hanya file PDF yang diperbolehkan" });
 
     const fileId = crypto.randomBytes(12).toString("hex");
     await filesStore().set(fileId, parsed.buffer);

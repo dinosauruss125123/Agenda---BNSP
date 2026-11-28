@@ -1,4 +1,4 @@
-const { signToken, setCookieHeader } = require("../lib/auth");
+const { signToken, setCookieHeader, safeEqual } = require("../lib/auth");
 
 // Cuma 2 akun tetap sesuai kebutuhan testing ini. Password diambil dari
 // environment variable Netlify, bukan ditulis di kode.
@@ -21,7 +21,7 @@ exports.handler = async (event) => {
 
   const username = String(body.username || "").toLowerCase().trim();
   const acc = ACCOUNTS[username];
-  if (!acc || acc.password !== body.password) {
+  if (!acc || !safeEqual(acc.password, String(body.password || ""))) {
     return { statusCode: 401, body: JSON.stringify({ error: "Username atau password salah" }) };
   }
 

@@ -73,9 +73,12 @@ function fmtDateLabel(d) {
   return d.toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 }
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 function formatFileSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -142,15 +145,16 @@ function computeAndRenderStats(items) {
   const todayItems = items.filter((i) => i.tanggal === todayStr);
   const totalToday = todayItems.length;
 
-  // "Dokumen Terunggah": di tampilan "Per Tanggal" ikut tanggal yang sedang dibuka;
-  // di tampilan "Semua Jadwal" diakumulasi semua (tidak dibatasi tanggal manapun).
+  // "Dokumen Terunggah": di tampilan "Per Tanggal" dihitung dari agenda yang tanggalnya
+  // sedang dibuka (sesuai daftar yang tampil di bawahnya). Sebelumnya dihitung dari
+  // tanggal UPLOAD, sehingga PDF yang diunggah di hari lain tidak terhitung sama sekali.
+  // Di tampilan "Semua Jadwal" diakumulasi semua agenda.
   let totalDocs;
   if (state.viewMode === "daily") {
     const docsRefDateStr = fmtDate(state.currentDate);
-    totalDocs = items.reduce((sum, i) => {
-      const uploadedOnRefDate = (i.attachments || []).filter((a) => a.uploadedAt && fmtDate(new Date(a.uploadedAt)) === docsRefDateStr);
-      return sum + uploadedOnRefDate.length;
-    }, 0);
+    totalDocs = items
+      .filter((i) => i.tanggal === docsRefDateStr)
+      .reduce((sum, i) => sum + (i.attachments || []).length, 0);
   } else {
     totalDocs = items.reduce((sum, i) => sum + (i.attachments || []).length, 0);
   }
@@ -437,12 +441,12 @@ function renderCard(item, num) {
   card.innerHTML = `
     ${canEdit ? '<button class="close-x" title="Hapus">&times;</button>' : ""}
     <span class="agenda-num">${num}</span>
-    <span class="agenda-time">🕐 ${item.jam}</span>
+    <span class="agenda-time">🕐 ${escapeHtml(item.jam)}</span>
     <p><span class="label">Asal Surat:</span> <strong>${escapeHtml(item.asalSurat)}</strong></p>
     <p><span class="label">Ket:</span> ${escapeHtml(item.keterangan)}</p>
     <div class="tags-row">
       ${(item.diteruskanKepada || []).map((r) => `<span class="tag-pill pill-penerima">${escapeHtml(r)}</span>`).join("")}
-      ${item.tags.map((t) => `<span class="tag-pill ${TAG_PILL_COLOR[t] || ""}">${t}</span>`).join("")}
+      ${item.tags.map((t) => `<span class="tag-pill ${TAG_PILL_COLOR[t] || ""}">${escapeHtml(t)}</span>`).join("")}
       ${item.noDisposisi ? `<span class="tag-pill pill-disposisi">No. Disposisi: ${escapeHtml(item.noDisposisi)}</span>` : ""}
     </div>
     ${item.noSurat ? `<div class="no-surat-row">${escapeHtml(item.noSurat)}</div>` : ""}
@@ -461,9 +465,13 @@ function renderCard(item, num) {
 
     card.querySelector(".close-x").onclick = async () => {
       if (!confirm("Hapus agenda ini?")) return;
-      await api(`/api/agenda-item?id=${item.id}`, "DELETE");
-      toast("Agenda dihapus");
-      refreshAgendaView();
+      try {
+        await api(`/api/agenda-item?id=${item.id}`, "DELETE");
+        toast("Agenda dihapus");
+        refreshAgendaView();
+      } catch (e) {
+        alert(e.message || "Gagal menghapus agenda.");
+      }
     };
   }
 
@@ -528,9 +536,13 @@ function renderAttachments(card, item, canEdit) {
       const attId = row.dataset.attId;
       btn.onclick = async () => {
         if (!confirm("Hapus file ini?")) return;
-        await api("/api/attachment-delete", "POST", { agendaId: item.id, fileId: attId });
-        toast("File dihapus");
-        refreshAgendaView();
+        try {
+          await api("/api/attachment-delete", "POST", { agendaId: item.id, fileId: attId });
+          toast("File dihapus");
+          refreshAgendaView();
+        } catch (e) {
+          alert(e.message || "Gagal menghapus file.");
+        }
       };
     });
   }
@@ -579,13 +591,20 @@ async function renderPdfIntoViewer(url, container) {
       const scale = targetWidth / unscaledViewport.width;
       const viewport = page.getViewport({ scale });
 
+      // Canvas dirender sesuai kerapatan layar (devicePixelRatio) supaya teks PDF
+      // tajam di HP, tetapi ukuran tampilnya tetap selebar kontainer (CSS width 100%).
+      const dpr = window.devicePixelRatio || 1;
       const canvas = document.createElement("canvas");
       canvas.className = "pdf-page-canvas";
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
+      canvas.width = Math.floor(viewport.width * dpr);
+      canvas.height = Math.floor(viewport.height * dpr);
       container.appendChild(canvas);
 
-      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+      await page.render({
+        canvasContext: canvas.getContext("2d"),
+        viewport,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+      }).promise;
     }
   } catch (err) {
     container.innerHTML = `
@@ -703,6 +722,15 @@ function openAgendaModal(existing) {
   };
 
   backdrop.querySelector("#mSave").onclick = async () => {
+    const saveBtn = backdrop.querySelector("#mSave");
+    if (saveBtn.disabled) return; // cegah klik ganda -> agenda tersimpan dobel
+    const resetSave = () => {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Simpan";
+    };
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Menyimpan...";
+
     const payload = {
       tanggal: backdrop.querySelector("#mTanggal").value,
       jam: backdrop.querySelector("#mJam").value,
@@ -714,6 +742,7 @@ function openAgendaModal(existing) {
     };
     if (!payload.tanggal || !payload.jam || !payload.asalSurat || !payload.keterangan) {
       alert("Mohon lengkapi semua field.");
+      resetSave();
       return;
     }
 
@@ -723,6 +752,7 @@ function openAgendaModal(existing) {
       const lainnya = backdrop.querySelector("#mLainnyaText").value.split(",").map((s) => s.trim()).filter(Boolean);
       if (!lainnya.length) {
         alert("Mohon isi nama penerima lainnya, atau hilangkan centang \"Lainnya\".");
+        resetSave();
         return;
       }
       penerima.push(...lainnya);
@@ -742,6 +772,7 @@ function openAgendaModal(existing) {
       refreshAgendaView();
     } catch (e) {
       alert(e.message);
+      resetSave();
     }
   };
 }
@@ -766,9 +797,12 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
 });
 
 document.getElementById("logoutBtn").addEventListener("click", async () => {
-  await api("/api/logout", "POST");
-  state.user = null;
-  window.location.href = "/";
+  try {
+    await api("/api/logout", "POST");
+  } finally {
+    state.user = null;
+    window.location.href = "/";
+  }
 });
 
 document.getElementById("addAgendaBtn").addEventListener("click", () => openAgendaModal(null));
@@ -799,12 +833,30 @@ document.getElementById("todayBtn").addEventListener("click", () => {
 });
 
 // ---------- Klik tanggal -> buka kalender native (bisa loncat bulan/tahun langsung) ----------
+// Logo sidebar: pakai /logo-bnsp.png. Kalau file belum ada, tampilkan ikon kalender.
+document.querySelectorAll("img.logo-img").forEach((img) => {
+  img.addEventListener("error", () => {
+    const fallback = document.createElement("span");
+    fallback.className = "logo-icon";
+    fallback.textContent = "📅";
+    img.replaceWith(fallback);
+  });
+});
+
 (function setupDatePicker() {
   const picker = document.getElementById("dailyDatePicker");
 
   // Samakan nilai input dengan tanggal yang sedang aktif, tepat sebelum kalender dibuka
   picker.addEventListener("pointerdown", () => {
     picker.value = fmtDate(state.currentDate);
+  });
+
+  // Di Chrome desktop, ikon kalender bawaan input yang membuka pemilih tanggal.
+  // Klik di area lain tidak membukanya, jadi paksa terbuka lewat showPicker().
+  picker.addEventListener("click", () => {
+    if (typeof picker.showPicker === "function") {
+      try { picker.showPicker(); } catch (_) { /* browser lama: pakai perilaku native */ }
+    }
   });
 
   picker.addEventListener("change", () => {
@@ -831,7 +883,7 @@ function renderNotifPanelList() {
     .map(
       (i) => `
       <div class="notif-item">
-        <span class="notif-item-time">${i.jam}</span>
+        <span class="notif-item-time">${escapeHtml(i.jam)}</span>
         <div>
           <div class="notif-item-title">${escapeHtml(i.asalSurat)}</div>
           <div class="notif-item-sub">${escapeHtml(i.keterangan)}</div>

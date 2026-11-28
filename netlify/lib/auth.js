@@ -4,6 +4,13 @@ const SECRET = process.env.JWT_SECRET || "dev-secret-ganti-ini";
 const COOKIE_NAME = "agenda_token";
 const COOKIE_SECURE = process.env.COOKIE_SECURE !== "0"; // default aktif (wajib untuk Netlify production https)
 
+// Perbandingan string yang tidak bocor lewat waktu respon
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
 function b64url(input) {
   return Buffer.from(input).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
@@ -25,7 +32,7 @@ function verifyToken(token) {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [header, body, sig] = parts;
-  if (hmac(`${header}.${body}`) !== sig) return null;
+  if (!safeEqual(hmac(`${header}.${body}`), sig)) return null;
   try {
     const payload = JSON.parse(b64urlDecode(body));
     if (payload.exp && Math.floor(Date.now() / 1000) > payload.exp) return null;
@@ -54,4 +61,4 @@ function requireUser(event) {
   return verifyToken(getCookie(event, COOKIE_NAME));
 }
 
-module.exports = { signToken, verifyToken, getCookie, setCookieHeader, clearCookieHeader, requireUser };
+module.exports = { signToken, verifyToken, getCookie, setCookieHeader, clearCookieHeader, requireUser, safeEqual };

@@ -4,6 +4,7 @@ const { readState, writeState } = require("../lib/db");
 const { insertAgendaRow } = require("../lib/sheets");
 const { notifyAgendaBaru } = require("../lib/telegram");
 const { cleanRecipients } = require("../lib/recipients");
+const { validateAgendaInput } = require("../lib/validate");
 
 const VALID_TAGS = [
   "Dipelajari/Dicermati",
@@ -57,10 +58,17 @@ exports.handler = async (event) => {
       if (!tanggal || !jam || !asalSurat || !keterangan) {
         return json(400, { error: "tanggal, jam, asalSurat, dan keterangan wajib diisi" });
       }
+      const errValidasi = validateAgendaInput(body);
+      if (errValidasi) return json(400, { error: errValidasi });
 
       const state = await readState();
+      // ID diambil dari yang terbesar antara penghitung dan ID yang sudah ada,
+      // supaya tidak pernah bentrok (penghitung bisa mundur kalau data di-reset).
+      const maxIdAda = state.agenda.reduce((m, a) => Math.max(m, Number(a.id) || 0), 0);
+      const idBaru = Math.max(Number(state.nextAgendaId) || 1, maxIdAda + 1);
+      state.nextAgendaId = idBaru + 1;
       const item = {
-        id: state.nextAgendaId++,
+        id: idBaru,
         tanggal,
         jam,
         asalSurat: String(asalSurat).trim(),
